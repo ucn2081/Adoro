@@ -6,117 +6,108 @@
 # ==========================================
 
 TOKEN="${CIVITAI_TOKEN}"
-url="$1"
+URL="$1"
 
 # ==========================================
 # VALIDACIONES
 # ==========================================
 
-if [[ -z "$url" ]]; then
+if [[ -z "$URL" || -z "$TOKEN" ]]; then
     echo "Uso: civitai URL"
+    echo "Comprueba CIVITAI_TOKEN."
     exit 1
 fi
 
-if [[ -z "$TOKEN" ]]; then
-    echo "Error: CIVITAI_TOKEN no está configurado."
-    exit 1
-fi
-
-for cmd in curl aria2c python3; do
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-        echo "Error: falta instalar $cmd"
+for cmd in curl python3; do
+    command -v "$cmd" >/dev/null 2>&1 || {
+        echo "Falta instalar $cmd"
         exit 1
-    fi
+    }
 done
 
 # ==========================================
-# EXTRAER ID DE VERSIÓN
+# EXTRAER ID Y FILEID
 # ==========================================
 
-version_id=$(echo "$url" |
-    sed -nE 's#.*api/download/models/([0-9]+).*#\1#p')
+readarray -t IDS < <(python3 -c '
+import sys, urllib.parse, re
+u=urllib.parse.urlparse(sys.argv[1])
+m=re.search(r"/api/download/models/(\d+)",u.path)
+q=urllib.parse.parse_qs(u.query)
+print(m.group(1) if m else "")
+print(q.get("fileId",[""])[0])
+' "$URL")
 
-if [[ -z "$version_id" ]]; then
-    echo "Error: no se pudo extraer el ID de versión."
+VERSION_ID="${IDS[0]}"
+FILE_ID="${IDS[1]}"
+
+if [[ -z "$VERSION_ID" || -z "$FILE_ID" ]]; then
+    echo "No se pudo identificar la versión o el archivo."
     exit 1
 fi
-
-echo "Versión Civitai: $version_id"
 
 # ==========================================
 # CONSULTAR API
 # ==========================================
 
-echo "Consultando información del modelo..."
+echo "Consultando Civitai..."
 
-json=$(curl -fsSL \
+JSON=$(curl -fsSL \
     -H "Authorization: Bearer $TOKEN" \
-    "https://civitai.com/api/v1/model-versions/$version_id") || {
-        echo "Error consultando la API de Civitai."
-        exit 1
-    }
+    "https://civitai.com/api/v1/model-versions/$VERSION_ID") || {
+    echo "Error consultando Civitai."
+    exit 1
+}
 
 # ==========================================
 # OBTENER NOMBRE ORIGINAL
 # ==========================================
 
-nombre=$(python3 -c '
+NOMBRE=$(python3 -c '
 import json,sys
 data=json.load(sys.stdin)
-files=data.get("files",[])
-primary=next((f for f in files if f.get("primary")), None)
-if primary is None and files:
-    primary=files[0]
-if primary:
-    print(primary.get("name",""))
-' <<< "$json")
+fid=sys.argv[1]
+for f in data.get("files",[]):
+    if str(f.get("id")) == fid:
+        print(f.get("name",""))
+        break
+' "$FILE_ID" <<< "$JSON")
 
-if [[ -z "$nombre" ]]; then
-    echo "Error: la API no devolvió el nombre del archivo."
+if [[ -z "$NOMBRE" ]]; then
+    echo "No se encontró el archivo solicitado."
     exit 1
 fi
-
-echo "Nombre original: $nombre"
 
 # ==========================================
 # COMPROBAR EXISTENCIA
 # ==========================================
 
-if [[ -f "$nombre" ]]; then
-    echo "El archivo ya existe: $nombre"
+if [[ -f "$NOMBRE" ]]; then
+    echo "El archivo ya existe: $NOMBRE"
     exit 0
-fi
-
-# ==========================================
-# OBTENER URL DE DESCARGA
-# ==========================================
-
-download_url=$(python3 -c '
-import json,sys
-data=json.load(sys.stdin)
-files=data.get("files",[])
-primary=next((f for f in files if f.get("primary")), None)
-if primary is None and files:
-    primary=files[0]
-if primary:
-    print(primary.get("downloadUrl",""))
-' <<< "$json")
-
-if [[ -z "$download_url" ]]; then
-    echo "No se encontró la URL de descarga."
-    exit 1
 fi
 
 # ==========================================
 # DESCARGAR
 # ==========================================
 
-echo "Iniciando descarga..."
+echo "Archivo: $NOMBRE"
+echo "Descargando..."
 
-exec aria2c \
-    -c \
-    -x 16 \
-    -s 16 \
-    -k 1M \
-    --out="$nombre" \
-    "$download_url"
+TEMP=$(mktemp) || exit 1
+trap 'rm -f "$TEMP"' EXIT
+
+HTTP=$(curl -sS -L \
+    -H "Authorization: Bearer $TOKEN" \
+    -o "$TEMP" \
+    -w '%{http_code}' \
+    "$URL")
+
+if [[ "$HTTP" != "200" ]]; then
+    echo "Error de descarga. HTTP $HTTP"
+    exit 1
+fi
+
+mv "$TEMP" "$NOMBRE"
+
+echo "Descarga completada: $NOMBRE"
